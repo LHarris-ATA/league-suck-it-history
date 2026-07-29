@@ -529,7 +529,11 @@ function lineChart({ series, xs, yFmt = fmt1, yTicksN = 4, invertY = false, yMin
   }
   const every = xTickEvery || Math.ceil(xs.length / 9);
   xs.forEach((x, i) => {
-    if (i % every === 0 || i === xs.length - 1) axis.append(s("text", { x: px(i), y: Hh - 8, "text-anchor": "middle" }, String(x)));
+    const isLast = i === xs.length - 1;
+    // skip a modulo tick that would crowd the always-drawn final tick
+    if (isLast || (i % every === 0 && xs.length - 1 - i >= every * 0.6)) {
+      axis.append(s("text", { x: px(i), y: Hh - 8, "text-anchor": "middle" }, String(x)));
+    }
   });
   svg.append(grid, axis);
   svg.append(s("g", { class: "base" }, s("line", { x1: padL, x2: W - padR, y1: invertY ? padT : Hh - padB, y2: invertY ? padT : Hh - padB, opacity: 0 })));
@@ -595,7 +599,7 @@ function lum([r, g, b]) {
   const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
   return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
 }
-function heatmap({ rows, cols, get, fmtCell }) {
+function heatmap({ rows, cols, get, fmtCell, onCell }) {
   const cw = 52, ch = 34, padL = 84, padT = 30;
   const W = padL + cols.length * cw + 8, Hh = padT + rows.length * ch + 6;
   const svg = s("svg", { viewBox: `0 0 ${W} ${Hh}` });
@@ -609,7 +613,7 @@ function heatmap({ rows, cols, get, fmtCell }) {
     if (!cell) return;
     const rgb = mix(lo, hi, Math.max(0, Math.min(1, cell.t)));
     const fill = `rgb(${rgb.join(",")})`;
-    const g = s("g", null,
+    const g = s("g", onCell ? { style: "cursor:pointer", role: "link", tabindex: "0" } : null,
       s("rect", { x: padL + j * cw + 1, y: padT + i * ch + 1, width: cw - 2, height: ch - 2, rx: 4, fill }),
       s("text", {
         x: padL + j * cw + cw / 2, y: padT + i * ch + ch / 2 + 4, "text-anchor": "middle",
@@ -617,6 +621,10 @@ function heatmap({ rows, cols, get, fmtCell }) {
       }, fmtCell(cell)));
     g.addEventListener("pointermove", (e) => ttShow(ttRows(null, [{ label: cell.tip, value: cell.tipV }]), e.clientX, e.clientY));
     g.addEventListener("pointerleave", ttHide);
+    if (onCell) {
+      g.addEventListener("click", () => onCell(i, j));
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter") onCell(i, j); });
+    }
     svg.append(g);
   }));
   return svg;
@@ -1343,7 +1351,180 @@ V.owners = () => {
         return { t: p, tip: `${D.owners[i]} vs ${D.owners[j]}`, tipV: `${c.w}-${c.l}${c.t ? "-" + c.t : ""} (${pct3(p)})`, v: p };
       },
       fmtCell: (c) => Math.round(c.v * 100) + "",
-    }), h("p", { class: "note" }, "Cell number is win percentage (0–100); hover any cell for the exact record. Unplayed week-15 placeholder games are excluded.")))));
+      onCell: (i, j) => { location.hash = `#/h2h/${i}/${j}`; },
+    }), h("p", { class: "note" }, "Cell number is win percentage (0–100); hover for the exact record, click any cell for the full rivalry breakdown. Unplayed week-15 placeholder games are excluded.")))));
+  return frag;
+};
+
+/* ---- head-to-head rivalry ---- */
+V.h2h = (aStr, bStr) => {
+  const A = Number(aStr), B = Number(bStr);
+  if (!D.owners[A] || !D.owners[B] || A === B) return h("p", null, "No such matchup.");
+  const nameA = D.owners[A], nameB = D.owners[B];
+  const cA = cssVar("--s1"), cB = cssVar("--s6");
+
+  const meetings = GAMES.filter((g) => {
+    if (!g.real) return false;
+    const oa = teamOid(g.si, g.tiA), ob = teamOid(g.si, g.tiB);
+    return (oa === A && ob === B) || (oa === B && ob === A);
+  }).map((g) => {
+    const aIsA = teamOid(g.si, g.tiA) === A;
+    return {
+      g, year: g.year, week: g.week, type: g.type,
+      aTeam: aIsA ? g.a : g.b, bTeam: aIsA ? g.b : g.a,
+      aPts: aIsA ? g.sA : g.sB, bPts: aIsA ? g.sB : g.sA,
+    };
+  }).sort((m, n) => (m.year - n.year) || (m.week - n.week));
+
+  const frag = h("div");
+  frag.append(crumb({ label: "Owners", href: "#/owners" }, { label: `${nameA} vs ${nameB}` }));
+  frag.append(h("div", { class: "hero", style: "padding-top:4px" },
+    h("h1", { class: "disp", style: "font-size:clamp(30px,4.5vw,46px)" }, `${nameA} vs ${nameB}`),
+    h("div", { class: "chalk" })));
+  if (!meetings.length) { frag.append(h("p", null, "These two have never met.")); return frag; }
+
+  let w = 0, l = 0, t = 0, pw = 0, pl = 0;
+  for (const m of meetings) {
+    if (m.aPts === m.bPts) t++;
+    else if (m.aPts > m.bPts) { w++; if (m.type.startsWith("Playoff")) pw++; }
+    else { l++; if (m.type.startsWith("Playoff")) pl++; }
+  }
+  // current streak (from most recent meeting backwards)
+  let streakN = 0, streakWho = null;
+  for (let i = meetings.length - 1; i >= 0; i--) {
+    const m = meetings[i];
+    const who = m.aPts === m.bPts ? null : (m.aPts > m.bPts ? nameA : nameB);
+    if (streakN === 0) { if (!who) break; streakWho = who; streakN = 1; }
+    else if (who === streakWho) streakN++;
+    else break;
+  }
+  const avgA = meetings.reduce((s2, m) => s2 + m.aPts, 0) / meetings.length;
+  const avgB = meetings.reduce((s2, m) => s2 + m.bPts, 0) / meetings.length;
+  const big = meetings.reduce((mx, m) => Math.abs(m.aPts - m.bPts) > Math.abs(mx.aPts - mx.bPts) ? m : mx);
+  const bigWinner = big.aPts > big.bPts ? nameA : nameB;
+
+  frag.append(h("div", { class: "tiles" },
+    tile("All-time record", `${w}-${l}${t ? "-" + t : ""}`, `${nameA}'s record vs ${nameB}`),
+    tile("Win percentage", pct3((w + 0.5 * t) / meetings.length), nameA),
+    tile("Avg score", `${fmt1(avgA)} – ${fmt1(avgB)}`, `${nameA} vs ${nameB}`),
+    tile("Playoff meetings", pw + pl ? `${pw}-${pl}` : "none", pw + pl ? `${nameA}'s playoff record` : null),
+    tile("Current streak", streakN ? `${streakWho} ×${streakN}` : "—", null),
+    tile("Biggest beatdown", fmt2(Math.abs(big.aPts - big.bPts)), `${bigWinner}, ${big.year} W${big.week}`),
+  ));
+
+  // margin-by-meeting diverging columns
+  const W = 760, Hh = 260, padL2 = 46, padB2 = 26, padT2 = 12, padR2 = 10;
+  const maxAbs = Math.max(...meetings.map((m) => Math.abs(m.aPts - m.bPts)), 1);
+  const mid = padT2 + (Hh - padT2 - padB2) / 2;
+  const scale = (Hh - padT2 - padB2) / 2 / maxAbs;
+  const svg = s("svg", { viewBox: `0 0 ${W} ${Hh}` });
+  const grid = s("g", { class: "grid" }), axis = s("g", { class: "axis" });
+  for (const v of [-maxAbs, -maxAbs / 2, maxAbs / 2, maxAbs]) {
+    grid.append(s("line", { x1: padL2, x2: W - padR2, y1: mid - v * scale, y2: mid - v * scale }));
+    axis.append(s("text", { x: padL2 - 6, y: mid - v * scale + 4, "text-anchor": "end" }, fmt0(Math.abs(v))));
+  }
+  svg.append(grid, axis);
+  svg.append(s("g", { class: "base" }, s("line", { x1: padL2, x2: W - padR2, y1: mid, y2: mid })));
+  const slot = (W - padL2 - padR2) / meetings.length;
+  const bw = Math.min(24, Math.max(4, slot - 4));
+  const tickEvery = Math.ceil(meetings.length / 10);
+  meetings.forEach((m, i) => {
+    const margin = m.aPts - m.bPts;
+    const x = padL2 + (i + 0.5) * slot - bw / 2;
+    const hgt = Math.max(1.5, Math.abs(margin) * scale);
+    const y = margin >= 0 ? mid - hgt : mid;
+    const bar = s("path", {
+      d: margin >= 0
+        ? barPath(x, y, bw, hgt, 4, false)
+        : `M${x},${y} h${bw} v${hgt - 4} a4,4 0 0 1 -4,4 h${-(bw - 8)} a4,4 0 0 1 -4,-4 z`,
+      fill: margin >= 0 ? cA : cB,
+    });
+    const hit = s("rect", { x: padL2 + i * slot, y: padT2, width: slot, height: Hh - padT2 - padB2, fill: "transparent", style: "cursor:pointer" });
+    hit.addEventListener("pointermove", (e) => ttShow(ttRows(`${m.year} Week ${m.week}`, [
+      { label: nameA, value: fmt2(m.aPts), color: cA },
+      { label: nameB, value: fmt2(m.bPts), color: cB },
+    ]), e.clientX, e.clientY));
+    hit.addEventListener("pointerleave", ttHide);
+    hit.addEventListener("click", () => { location.hash = `#/game/${m.year}/${m.week}/${m.g.tiA}`; });
+    if (i % tickEvery === 0) axis.append(s("text", { x: padL2 + (i + 0.5) * slot, y: Hh - 8, "text-anchor": "middle" }, "'" + String(m.year).slice(2)));
+    svg.append(bar, hit);
+  });
+  frag.append(h("div", { class: "section" },
+    h("h2", { class: "disp" }, "Every margin"),
+    h("p", { class: "sub" }, `Each bar is one meeting — up means ${nameA} won, down means ${nameB} did. Click a bar for the box score.`),
+    card(null, null, h("div", { class: "chart-card" }, svg,
+      legend([{ label: nameA + " wins", color: cA }, { label: nameB + " wins", color: cB }])))));
+
+  // cumulative wins race
+  let ca = 0, cb = 0;
+  const raceA = meetings.map((m) => (m.aPts > m.bPts ? ++ca : ca));
+  cb = 0;
+  const raceB = meetings.map((m) => (m.bPts > m.aPts ? ++cb : cb));
+  frag.append(h("div", { class: "section" },
+    h("h2", { class: "disp" }, "The race"),
+    h("p", { class: "sub" }, "Cumulative wins over the rivalry's history"),
+    card(null, null, h("div", { class: "chart-card" },
+      lineChart({
+        series: [
+          { name: nameA, color: cA, values: raceA },
+          { name: nameB, color: cB, values: raceB },
+        ],
+        xs: meetings.map((m) => `${m.year} W${m.week}`), height: 260, yFmt: fmt0,
+      }),
+      legend([{ label: nameA, color: cA }, { label: nameB, color: cB }], "ln")))));
+
+  // record by game type
+  const byType = {};
+  for (const m of meetings) {
+    const cat = m.type === "Regular Season" ? "Regular season"
+      : m.type === "Play-In" ? "Play-in"
+      : m.type.startsWith("Playoff") ? "Playoffs" : "Consolation";
+    const r = byType[cat] || (byType[cat] = { w: 0, l: 0, t: 0 });
+    if (m.aPts === m.bPts) r.t++; else if (m.aPts > m.bPts) r.w++; else r.l++;
+  }
+  frag.append(h("div", { class: "section" }, h("div", { class: "grid g-2" },
+    card("Record by game type", `${nameA}'s record vs ${nameB}`, dataTable({
+      cols: [
+        { k: "t", label: "Type", get: (r) => r[0] },
+        { k: "r", label: "Record", get: (r) => `${r[1].w}-${r[1].l}${r[1].t ? "-" + r[1].t : ""}`, sort: (r) => r[1].w },
+        { k: "p", label: "Win %", num: true, get: (r) => (r[1].w + 0.5 * r[1].t) / (r[1].w + r[1].l + r[1].t), fmt: pct3 },
+      ],
+      rows: Object.entries(byType), pageSize: 6,
+    })),
+    card("Scoring", "Across all meetings", dataTable({
+      cols: [
+        { k: "s", label: "Stat", get: (r) => r[0] },
+        { k: "a", label: nameA, num: true, get: (r) => r[1], fmt: fmt2 },
+        { k: "b", label: nameB, num: true, get: (r) => r[2], fmt: fmt2 },
+      ],
+      rows: [
+        ["Average", avgA, avgB],
+        ["Best game", Math.max(...meetings.map((m) => m.aPts)), Math.max(...meetings.map((m) => m.bPts))],
+        ["Worst game", Math.min(...meetings.map((m) => m.aPts)), Math.min(...meetings.map((m) => m.bPts))],
+        ["Total points", meetings.reduce((s2, m) => s2 + m.aPts, 0), meetings.reduce((s2, m) => s2 + m.bPts, 0)],
+      ],
+      pageSize: 6,
+    })))));
+
+  // every meeting
+  frag.append(h("div", { class: "section" },
+    h("h2", { class: "disp" }, "Every meeting"),
+    h("p", { class: "sub" }, "Click a game for the full box score and scoring timeline"),
+    card(null, null, dataTable({
+      cols: [
+        { k: "y", label: "Season", num: true, get: (m) => m.year },
+        { k: "w", label: "Wk", num: true, get: (m) => m.week },
+        { k: "ty", label: "Type", get: (m) => m.type, render: (m) => gameTypeChip(m.type) },
+        { k: "at", label: nameA, get: (m) => m.aTeam },
+        { k: "ap", label: "Pts", num: true, get: (m) => m.aPts, fmt: fmt2 },
+        { k: "bt", label: nameB, get: (m) => m.bTeam },
+        { k: "bp", label: "Pts", num: true, get: (m) => m.bPts, fmt: fmt2 },
+        { k: "win", label: "Winner", get: (m) => m.aPts === m.bPts ? "Tie" : (m.aPts > m.bPts ? nameA : nameB) },
+        { k: "mg", label: "Margin", num: true, get: (m) => Math.abs(m.aPts - m.bPts), fmt: fmt2 },
+      ],
+      rows: meetings, sortInit: { k: "y", dir: -1 },
+      onRow: (m) => { location.hash = `#/game/${m.year}/${m.week}/${m.g.tiA}`; },
+    }))));
   return frag;
 };
 
@@ -1498,9 +1679,11 @@ function renderRoute() {
   const params = new URLSearchParams(qs || "");
   const seg = path.split("/").filter(Boolean);
   const view = document.getElementById("view");
+  const tabAlias = { season: "", game: "", h2h: "owners", player: "players" };
+  const active = seg.length ? (tabAlias[seg[0]] ?? seg[0]) : "";
   document.querySelectorAll(".tab").forEach((t) => {
-    const th = t.getAttribute("href");
-    t.classList.toggle("on", th === "#/" ? seg.length === 0 || seg[0] === "season" || seg[0] === "game" : th.slice(2) === seg[0]);
+    const th = t.getAttribute("href").slice(2);
+    t.classList.toggle("on", th === active);
   });
   let node;
   if (!seg.length) node = V.home();
@@ -1511,6 +1694,7 @@ function renderRoute() {
   else if (seg[0] === "players") node = V.players(params);
   else if (seg[0] === "player") node = V.player(seg[1]);
   else if (seg[0] === "owners") node = V.owners();
+  else if (seg[0] === "h2h") node = V.h2h(seg[1], seg[2]);
   else if (seg[0] === "tx") node = V.tx(params);
   else if (seg[0] === "records") node = V.records();
   else node = V.home();
