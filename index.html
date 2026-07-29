@@ -401,6 +401,28 @@ function playerIndex() {
   }
   return PIDX;
 }
+let PMOV = null;
+function playerMovesIndex() {
+  // pid -> {drafted: [{si, ti}], adds: [txrow], drops: [txrow]}
+  if (PMOV) return PMOV;
+  PMOV = new Map();
+  const entry = (pid) => {
+    let e = PMOV.get(pid);
+    if (!e) { e = { drafted: [], adds: [], drops: [] }; PMOV.set(pid, e); }
+    return e;
+  };
+  D.seasons.forEach((sn, si) => {
+    for (const p of sn.draft) entry(p[3]).drafted.push({ si, ti: p[4] });
+  });
+  for (const r of D.tx) {
+    if (r[3] < 0) continue;
+    const t = D.txTypes[r[2]];
+    if (t === "Add") entry(r[3]).adds.push(r);
+    else if (t === "Drop") entry(r[3]).drops.push(r);
+  }
+  return PMOV;
+}
+
 // owner careers from standings
 const CAREER = {};
 D.owners.forEach((o, oid) => { CAREER[oid] = []; });
@@ -456,7 +478,10 @@ function niceTicks(max, n = 4) {
   const m = err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1;
   const st = m * step;
   const out = [];
-  for (let v = 0; v <= max + 1e-9; v += st) out.push(v);
+  for (let v = 0; ; v += st) {
+    out.push(v);
+    if (v >= max - 1e-9) break; // always cover the max so bars never overflow
+  }
   return out;
 }
 
@@ -1233,7 +1258,15 @@ V.players = () => {
         if (D.slots[r[3]] !== "BN") starts++;
         if (!best || r[5] > best[5]) best = r;
       }
-      agg.push({ pid, g: rs.length, starts, pts, ppg: pts / rs.length, best });
+      const mv = playerMovesIndex().get(pid) || { drafted: [], adds: [], drops: [] };
+      const wantSi = playersState.season === "all" ? null : SI[Number(playersState.season)];
+      const inSeason = (si2) => wantSi == null || si2 === wantSi;
+      agg.push({
+        pid, g: rs.length, starts, pts, ppg: pts / rs.length, best,
+        drafted: mv.drafted.filter((d2) => inSeason(d2.si)).length,
+        added: mv.adds.filter((r2) => inSeason(r2[0])).length,
+        dropped: mv.drops.filter((r2) => inSeason(r2[0])).length,
+      });
     }
     body.replaceChildren(
       h("div", { class: "tiles" },
@@ -1248,6 +1281,9 @@ V.players = () => {
           { k: "pts", label: "Points", num: true, get: (r) => r.pts, fmt: fmt2 },
           { k: "ppg", label: "PPG", num: true, get: (r) => r.ppg, fmt: fmt2 },
           { k: "best", label: "Best game", num: true, get: (r) => r.best[5], render: (r) => h("span", null, fmt2(r.best[5]), h("span", { class: "mini" }, ` ${D.seasons[r.best[0]].year} W${r.best[1]}`)) },
+          { k: "dr", label: "Drafted", num: true, get: (r) => r.drafted },
+          { k: "ad", label: "Added", num: true, get: (r) => r.added },
+          { k: "dp", label: "Dropped", num: true, get: (r) => r.dropped },
         ],
         rows: agg, sortInit: { k: "pts", dir: -1 },
         onRow: (r) => { location.hash = `#/player/${r.pid}`; },
@@ -1268,13 +1304,47 @@ V.player = (pidStr) => {
     h("h1", { class: "disp", style: "font-size:clamp(30px,4.5vw,46px)" }, playerName(pid)),
     h("div", { class: "chalk" }),
     h("p", { class: "lede" }, playerPos(pid) + " · as rostered in this league")));
-  if (!rows.length) { frag.append(h("p", null, "Never appeared in a lineup (drafted or transacted only).")); return frag; }
+  const mv = playerMovesIndex().get(pid) || { drafted: [], adds: [], drops: [] };
+  if (!rows.length && !mv.drafted.length && !mv.adds.length && !mv.drops.length) {
+    frag.append(h("p", null, "No roster history for this player."));
+    return frag;
+  }
   const total = rows.reduce((a, r) => a + r[5], 0);
-  const best = rows.reduce((m, r) => r[5] > m[5] ? r : m);
+  const starts = rows.filter((r) => D.slots[r[3]] !== "BN").length;
+  const best = rows.length ? rows.reduce((m, r) => r[5] > m[5] ? r : m) : null;
   frag.append(h("div", { class: "tiles" },
     tile("Career points here", fmt2(total), null),
-    tile("Games in lineups", String(rows.length), `${rows.filter((r) => D.slots[r[3]] !== "BN").length} starts`),
-    tile("Best game", fmt2(best[5]), `${D.seasons[best[0]].year} W${best[1]} for ${teamName(best[0], best[2])}`)));
+    tile("Games in lineups", String(rows.length), `${starts} starts`),
+    best ? tile("Best game", fmt2(best[5]), `${D.seasons[best[0]].year} W${best[1]} for ${teamName(best[0], best[2])}`) : null,
+    tile("Drafted", `${mv.drafted.length}×`, null),
+    tile("Added", `${mv.adds.length}×`, null),
+    tile("Dropped", `${mv.drops.length}×`, null)));
+
+  // per-owner breakdown: who started, drafted, added, dropped this player
+  const per = {};
+  const perOwner = (oid) => per[oid] || (per[oid] = { games: 0, starts: 0, drafted: 0, added: 0, dropped: 0 });
+  for (const r of rows) {
+    const e = perOwner(teamOid(r[0], r[2]));
+    e.games++;
+    if (D.slots[r[3]] !== "BN") e.starts++;
+  }
+  for (const d2 of mv.drafted) perOwner(teamOid(d2.si, d2.ti)).drafted++;
+  for (const r of mv.adds) if (r[6] >= 0) perOwner(r[6]).added++;
+  for (const r of mv.drops) if (r[6] >= 0) perOwner(r[6]).dropped++;
+  frag.append(h("div", { class: "section" }, card("By owner", "Who rostered, started, and churned this player",
+    dataTable({
+      cols: [
+        { k: "o", label: "Owner", get: (r) => D.owners[r[0]] },
+        { k: "g", label: "Games rostered", num: true, get: (r) => r[1].games },
+        { k: "st", label: "Starts", num: true, get: (r) => r[1].starts },
+        { k: "dr", label: "Drafted", num: true, get: (r) => r[1].drafted },
+        { k: "ad", label: "Added", num: true, get: (r) => r[1].added },
+        { k: "dp", label: "Dropped", num: true, get: (r) => r[1].dropped },
+      ],
+      rows: Object.entries(per).map(([oid, v]) => [Number(oid), v]).sort((x, y2) => y2[1].games - x[1].games),
+      pageSize: 12,
+    }))));
+  if (!rows.length) return frag;
   // season totals bar
   const perSeason = {};
   for (const r of rows) { const y = D.seasons[r[0]].year; perSeason[y] = (perSeason[y] || 0) + r[5]; }
@@ -1536,7 +1606,7 @@ V.h2h = (aStr, bStr) => {
 };
 
 /* ---- transactions ---- */
-const txState = { season: "all", owner: "all", type: "all" };
+const txState = { season: "all", owner: "all", type: "all", q: "" };
 V.tx = (params) => {
   if (params.get("season")) txState.season = params.get("season");
   const frag = h("div");
@@ -1548,6 +1618,7 @@ V.tx = (params) => {
     { k: "season", label: "Season", options: yearOpts() },
     { k: "owner", label: "Owner", options: ownerOpts() },
     { k: "type", label: "Type", options: [optAll("All types"), ...D.txTypes.map((t, i) => ({ v: i, l: t }))] },
+    { k: "q", label: "Player", type: "search", placeholder: "Player name…", def: "" },
   ];
   const resolveEnd = (si, code) => code === -1 ? "Free Agents" : code === -2 ? "Waivers" : code === -3 ? "—" : teamName(si, code);
   function apply() {
@@ -1555,6 +1626,10 @@ V.tx = (params) => {
     if (txState.season !== "all") rows = rows.filter((r) => D.seasons[r[0]].year === Number(txState.season));
     if (txState.owner !== "all") rows = rows.filter((r) => r[6] === Number(txState.owner));
     if (txState.type !== "all") rows = rows.filter((r) => r[2] === Number(txState.type));
+    if (txState.q) {
+      const q = txState.q.toLowerCase();
+      rows = rows.filter((r) => r[3] >= 0 && playerName(r[3]).toLowerCase().includes(q));
+    }
     const adds = rows.filter((r) => D.txTypes[r[2]] === "Add").length;
     const drops = rows.filter((r) => D.txTypes[r[2]] === "Drop").length;
     const trades = rows.filter((r) => D.txTypes[r[2]].startsWith("Trade")).length;
