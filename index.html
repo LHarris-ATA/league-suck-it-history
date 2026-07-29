@@ -253,6 +253,13 @@ table.dt td .mini { color: var(--ink-3); font-size: 12px; }
 .tooltip .tt-row .v { font-weight: 650; font-variant-numeric: tabular-nums; margin-left: auto; padding-left: 12px; }
 .tooltip .tt-key { width: 10px; height: 3px; border-radius: 2px; flex-shrink: 0; }
 
+/* clickable heatmap cells */
+.hm-cell rect { transition: filter .1s; }
+.hm-cell:hover rect, .hm-cell:focus-visible rect {
+  stroke: var(--accent); stroke-width: 2.5;
+  filter: brightness(1.12);
+}
+
 /* owner emphasis picker */
 .ownpick { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 .ownpick button {
@@ -613,13 +620,13 @@ function heatmap({ rows, cols, get, fmtCell, onCell }) {
     if (!cell) return;
     const rgb = mix(lo, hi, Math.max(0, Math.min(1, cell.t)));
     const fill = `rgb(${rgb.join(",")})`;
-    const g = s("g", onCell ? { style: "cursor:pointer", role: "link", tabindex: "0" } : null,
+    const g = s("g", onCell ? { style: "cursor:pointer", role: "link", tabindex: "0", class: "hm-cell" } : null,
       s("rect", { x: padL + j * cw + 1, y: padT + i * ch + 1, width: cw - 2, height: ch - 2, rx: 4, fill }),
       s("text", {
         x: padL + j * cw + cw / 2, y: padT + i * ch + ch / 2 + 4, "text-anchor": "middle",
         fill: lum(rgb) > 0.35 ? "#0b0b0b" : "#ffffff", "font-size": "11", "font-family": "system-ui,sans-serif",
       }, fmtCell(cell)));
-    g.addEventListener("pointermove", (e) => ttShow(ttRows(null, [{ label: cell.tip, value: cell.tipV }]), e.clientX, e.clientY));
+    g.addEventListener("pointermove", (e) => ttShow(ttRows(onCell ? "Click for the full rivalry page" : null, [{ label: cell.tip, value: cell.tipV }]), e.clientX, e.clientY));
     g.addEventListener("pointerleave", ttHide);
     if (onCell) {
       g.addEventListener("click", () => onCell(i, j));
@@ -1341,7 +1348,7 @@ V.owners = () => {
   const hasGames = (i, j) => H2H[i][j].w + H2H[i][j].l + H2H[i][j].t > 0;
   frag.append(h("div", { class: "section" },
     h("h2", { class: "disp" }, "Head to head, all time"),
-    h("p", { class: "sub" }, "Row owner's win% against column owner — all games including playoffs"),
+    h("p", { class: "sub" }, "Row owner's win% against column owner — click any cell to open that rivalry's full breakdown: every meeting, charts, and records"),
     card(null, null, h("div", { class: "chart-card", style: "overflow-x:auto" }, heatmap({
       rows: D.owners, cols: D.owners,
       get: (i, j) => {
